@@ -1,0 +1,15 @@
+id: maixcam2_px4_mavlink
+name: MaixCAM2 PX4 MAVLink
+name[zh]: MaixCAM2 PX4通信
+version: 1.0.0
+author: MaixCAM2 User
+desc: PX4 telemetry and visual offboard bridge using pymavlink
+desc[zh]: 使用pymavlink实现PX4遥测与视觉控制桥接
+files:
+  - main.py
+  - config.py
+  - px4_mavlink.py
+  - target_store.py
+  - target_control.py
+  - control_worker.py
+  - yolo_bridge.py

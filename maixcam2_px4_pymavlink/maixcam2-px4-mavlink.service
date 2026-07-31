@@ -1,0 +1,14 @@
+[Unit]
+Description=MaixCAM2 PX4 pymavlink service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/maixcam2_px4_pymavlink
+ExecStart=/root/maixcam2_px4_pymavlink/run.sh
+Restart=on-failure
+RestartSec=2
+User=root
+
+[Install]
+WantedBy=multi-user.target
