@@ -44,11 +44,27 @@ def send_to_fc(report):
     pass
 
 
+_cv_failed = False           # sticky: appearance matching degraded, shown on LCD
+
+
 def to_cv(img):
-    """maix.image.Image -> BGR numpy array, or None if conversion unavailable."""
+    """maix.image.Image -> BGR numpy array, or None if conversion failed.
+
+    Returning None here silently disables appearance matching for the whole
+    run: every histogram becomes None, _hist_sim falls back to a flat 0.5, and
+    global re-acquire can never fire (it needs > reacquire_sim_th). That is a
+    large, invisible behavior change, so the first failure is reported with its
+    cause and the overlay is marked NOCV from then on.
+    """
+    global _cv_failed
     try:
         return image.image2cv(img, ensure_bgr=True, copy=False)
-    except Exception:
+    except Exception as e:
+        if not _cv_failed:
+            _cv_failed = True
+            print("WARNING: image2cv failed (%s: %s) -- appearance matching is "
+                  "DISABLED, tracker is motion+size only and cannot re-acquire "
+                  "a lost target." % (type(e).__name__, e))
         return None
 
 
@@ -84,7 +100,10 @@ def main():
         if tracker.state is not None:
             cx, cy, w, h = tracker.state
             side = tracker.search_side()
-            img.draw_rect(int(cx - side / 2), int(cy - side / 2),
+            # search box is drawn at the predicted center, which is where the
+            # tracker actually looked this frame
+            sx, sy = tracker.search_center()
+            img.draw_rect(int(sx - side / 2), int(sy - side / 2),
                           int(side), int(side), color=COLOR_SEARCH, thickness=1)
             if report.present:
                 img.draw_rect(int(cx - w / 2), int(cy - h / 2), int(w), int(h),
@@ -92,8 +111,9 @@ def main():
                 img.draw_string(int(cx - w / 2), max(0, int(cy - h / 2) - 16),
                                 "id%d %.2f" % (report.target_id, report.conf),
                                 color=COLOR_TARGET)
-        img.draw_string(4, 4, "%s fps=%.1f err=(%+.2f,%+.2f)" %
-                        (report.state, fps, report.error_x, report.error_y),
+        img.draw_string(4, 4, "%s fps=%.1f err=(%+.2f,%+.2f)%s" %
+                        (report.state, fps, report.error_x, report.error_y,
+                         " NOCV" if _cv_failed else ""),
                         color=COLOR_TEXT)
         disp.show(img)
 
