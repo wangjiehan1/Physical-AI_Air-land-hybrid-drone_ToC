@@ -1,12 +1,4 @@
-"""Velocity-prediction sanity checks. No camera, no YOLO, no MaixCAM2.
-
-Covers the "Math / sanity" and "Guards actually fire" blocks of the validation
-checklist in .claude/personal/plan.md. Feeds fake detections straight into
-PersonTracker so every number is exact and repeatable.
-
-Run:
-    python test_velocity.py
-"""
+# Velocity-prediction sanity checks. No camera, no YOLO, no MaixCAM2.
 
 from typing import List, Optional, Sequence, Tuple
 

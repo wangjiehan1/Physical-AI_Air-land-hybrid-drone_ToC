@@ -1,18 +1,4 @@
-"""MaixCAM2 person-follow tracker (MaixPy).
-
-YOLO11n person detection + MixFormerV2-style single-target tracking
-(see tracker_core.py for the method). Per frame it produces the section-9
-target record and the normalized center error (error_x, error_y) that the
-future mavlink_manager will forward to PX4.
-
-Run on the device:
-    scp tracking/tracker_core.py tracking/person_tracker.py root@<cam-ip>:/root/tracking/
-    ssh root@<cam-ip> "cd /root/tracking && python person_tracker.py"
-
-Same conventions as ram_test/yolo_worker.py: camera resolution comes from the
-model, only the latest frame is processed (section 6), display goes to the
-on-board LCD.
-"""
+# This file is not used anymore (eaten by main.py)
 
 import os
 import sys
@@ -114,6 +100,9 @@ def main():
         img.draw_string(4, 4, "%s fps=%.1f err=(%+.2f,%+.2f)%s" %
                         (report.state, fps, report.error_x, report.error_y,
                          " NOCV" if _cv_failed else ""),
+                        color=COLOR_TEXT)
+        img.draw_string(4, 24, "v=(%+.0f,%+.0f) px/s  lost=%d" %
+                        (tracker.vx, tracker.vy, tracker.lost_frames),
                         color=COLOR_TEXT)
         disp.show(img)
 

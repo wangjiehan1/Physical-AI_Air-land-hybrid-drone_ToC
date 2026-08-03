@@ -1,0 +1,167 @@
+"""Person-follow tracker with a live MJPEG stream (MaixCAM2 / MaixPy).
+
+Same tracking as person_tracker.py, served over HTTP instead of only shown on
+the LCD. MJPEG, not RTSP -- RTSP was unfixably laggy.
+
+Run on the board:  python main.py
+Watch:             http://<board-ip>:8000
+Record -- on your laptop, while it streams. The board saves nothing, so without
+this the flight is not kept:
+    ffmpeg -i http://<board-ip>:8000/stream -c:v libx264 flight1.mp4
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from maix import app, camera, display, http, image, nn, time  # noqa: E402
+from tracker_core import (  # noqa: E402
+    Detection, PersonTracker, TargetReport, TrackerConfig,
+)
+
+MODEL_PATH = "/root/models/yolo11n.mud"
+PERSON_CLASS_ID = 0          # COCO "person"
+DET_CONF_TH = 0.30           # low YOLO gate; the tracker applies its own gates
+DET_IOU_TH = 0.45
+REPORT_EVERY_S = 0.5
+FPS_WINDOW_S = 2.0
+
+# Raise if to_jpeg() costs enough fps to hurt tracking -- the stream is the
+# expendable half.
+STREAM_EVERY_N = 1
+
+COLOR_TARGET = image.Color.from_rgb(0, 255, 0)
+COLOR_OTHER = image.Color.from_rgb(160, 160, 160)
+COLOR_SEARCH = image.Color.from_rgb(255, 255, 0)
+COLOR_TEXT = image.Color.from_rgb(255, 255, 255)
+
+_warned = set()
+
+
+def warn_once(key: str, message: str) -> None:
+    """Print a degradation warning the first time only, then stay quiet."""
+    if key not in _warned:
+        _warned.add(key)
+        print("WARNING: " + message)
+
+
+def send_to_fc(report: TargetReport) -> None:
+    """Hand the target record to the flight-control link.
+
+    TODO: real MAVLink layer (docs section 10) -- target-valid flag, center
+    error and confidence to PX4 over UART @ 115200.
+    """
+    pass
+
+
+def to_cv(img):
+    """maix Image -> BGR numpy array, or None if conversion failed.
+
+    None disables appearance matching for the whole run: histograms go None,
+    similarity flattens to 0.5, and global re-acquire can never fire. Large and
+    invisible, hence the warning and the NOCV marker on the overlay.
+    """
+    try:
+        return image.image2cv(img, ensure_bgr=True, copy=False)
+    except Exception as e:
+        warn_once("cv", "image2cv failed (%s: %s) -- appearance matching is "
+                        "DISABLED, tracker is motion+size only and cannot "
+                        "re-acquire a lost target." % (type(e).__name__, e))
+        return None
+
+
+def push_frame(stream, img) -> None:
+    """Publish one frame to the MJPEG stream. Never fatal.
+
+    The live view is the lowest-priority consumer (docs section 13); losing it
+    must not take down the tracking that actually flies the drone.
+    """
+    try:
+        stream.write(img.to_jpeg())
+    except Exception as e:
+        warn_once("stream", "stream write failed (%s: %s) -- live view is off, "
+                            "tracking continues." % (type(e).__name__, e))
+
+
+def draw_overlay(img, persons, tracker: PersonTracker, report: TargetReport,
+                 fps: float) -> None:
+    for d in persons:
+        img.draw_rect(int(d.x), int(d.y), int(d.w), int(d.h),
+                      color=COLOR_OTHER, thickness=1)
+
+    if tracker.state is not None:
+        cx, cy, w, h = tracker.state
+        side = tracker.search_side()
+        sx, sy = tracker.search_center()   # predicted, i.e. where it looked
+        img.draw_rect(int(sx - side / 2), int(sy - side / 2),
+                      int(side), int(side), color=COLOR_SEARCH, thickness=1)
+        if report.present:
+            img.draw_rect(int(cx - w / 2), int(cy - h / 2), int(w), int(h),
+                          color=COLOR_TARGET, thickness=3)
+            img.draw_string(int(cx - w / 2), max(0, int(cy - h / 2) - 16),
+                            "id%d %.2f" % (report.target_id, report.conf),
+                            color=COLOR_TARGET)
+
+    img.draw_string(4, 4, "%s fps=%.1f err=(%+.2f,%+.2f)%s" %
+                    (report.state, fps, report.error_x, report.error_y,
+                     " NOCV" if "cv" in _warned else ""),
+                    color=COLOR_TEXT)
+    img.draw_string(4, 24, "v=(%+.0f,%+.0f) px/s  lost=%d" %
+                    (tracker.vx, tracker.vy, tracker.lost_frames),
+                    color=COLOR_TEXT)
+
+
+def main() -> None:
+    detector = nn.YOLO11(model=MODEL_PATH)
+    cam = camera.Camera(detector.input_width(), detector.input_height(),
+                        detector.input_format())
+    disp = display.Display()
+
+    stream = http.JpegStreamer()
+    stream.start()
+    print("STREAM http://%s:%s" % (stream.host(), stream.port()))
+
+    tracker = PersonTracker(TrackerConfig(), detector.input_width(),
+                            detector.input_height())
+
+    frames = 0
+    frame_i = 0
+    fps = 0.0
+    fps_t0 = time.ticks_s()
+    last_report = fps_t0
+
+    while not app.need_exit():
+        img = cam.read()
+        # timestamp at capture, not after detect() -- inference time varies and
+        # velocity is px/second off these timestamps
+        ts_ms = time.ticks_ms()
+
+        objs = detector.detect(img, conf_th=DET_CONF_TH, iou_th=DET_IOU_TH)
+        persons = [Detection(o.x, o.y, o.w, o.h, o.score)
+                   for o in objs if o.class_id == PERSON_CLASS_ID]
+
+        report = tracker.update(to_cv(img), persons, ts_ms)
+        send_to_fc(report)
+
+        draw_overlay(img, persons, tracker, report, fps)
+
+        # streamed after the overlay, so the browser sees what the LCD sees
+        frame_i += 1
+        if frame_i % STREAM_EVERY_N == 0:
+            push_frame(stream, img)
+        disp.show(img)
+
+        frames += 1
+        now = time.ticks_s()
+        if now - fps_t0 >= FPS_WINDOW_S:
+            fps = frames / (now - fps_t0)
+            frames = 0
+            fps_t0 = now
+        if now - last_report >= REPORT_EVERY_S:
+            print(report.line())
+            last_report = now
+
+
+if __name__ == "__main__":
+    main()
