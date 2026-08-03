@@ -16,6 +16,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from maix import app, camera, display, http, image, nn, time  # noqa: E402
+from control_server import (  # noqa: E402
+    CONTROL_PORT, FollowState, start_control_server,
+)
 from tracker_core import (  # noqa: E402
     Detection, PersonTracker, TargetReport, TrackerConfig,
 )
@@ -46,11 +49,17 @@ def warn_once(key: str, message: str) -> None:
         print("WARNING: " + message)
 
 
-def send_to_fc(report: TargetReport) -> None:
-    """Hand the target record to the flight-control link.
+def send_to_fc(report: TargetReport, command: dict) -> None:
+    """Hand the target record and the phone's commands to the flight link.
 
     TODO: real MAVLink layer (docs section 10) -- target-valid flag, center
     error and confidence to PX4 over UART @ 115200.
+
+    `command` is one frame's snapshot of the phone state: follow_enabled,
+    mode, domain, height_m. Passed through untouched -- their physical
+    interpretation is the MAVLink side's call, not the tracker's. The one
+    binding rule is `follow_enabled`: when False, send nothing that moves the
+    drone, whatever the tracker reports.
     """
     pass
 
@@ -85,7 +94,7 @@ def push_frame(stream, img) -> None:
 
 
 def draw_overlay(img, persons, tracker: PersonTracker, report: TargetReport,
-                 fps: float) -> None:
+                 fps: float, state: FollowState) -> None:
     for d in persons:
         img.draw_rect(int(d.x), int(d.y), int(d.w), int(d.h),
                       color=COLOR_OTHER, thickness=1)
@@ -110,6 +119,7 @@ def draw_overlay(img, persons, tracker: PersonTracker, report: TargetReport,
     img.draw_string(4, 24, "v=(%+.0f,%+.0f) px/s  lost=%d" %
                     (tracker.vx, tracker.vy, tracker.lost_frames),
                     color=COLOR_TEXT)
+    img.draw_string(4, 44, state.hud_line(), color=COLOR_TEXT)
 
 
 def main() -> None:
@@ -121,6 +131,10 @@ def main() -> None:
     stream = http.JpegStreamer()
     stream.start()
     print("STREAM http://%s:%s" % (stream.host(), stream.port()))
+
+    state = FollowState()
+    if start_control_server(state, stream_port=int(stream.port())) is not None:
+        print("CONTROL http://%s:%d" % (stream.host(), CONTROL_PORT))
 
     tracker = PersonTracker(TrackerConfig(), detector.input_width(),
                             detector.input_height())
@@ -142,9 +156,16 @@ def main() -> None:
                    for o in objs if o.class_id == PERSON_CLASS_ID]
 
         report = tracker.update(to_cv(img), persons, ts_ms)
-        send_to_fc(report)
 
-        draw_overlay(img, persons, tracker, report, fps)
+        # Watchdog before send_to_fc, so a command from a phone that has since
+        # gone silent never reaches the flight controller.
+        if state.enforce_link_watchdog():
+            print("WARNING: control link lost -- follow disabled.")
+        send_to_fc(report, state.snapshot())
+
+        state.publish(fps, report.state, report.error_x, report.error_y,
+                      report.present)
+        draw_overlay(img, persons, tracker, report, fps, state)
 
         # streamed after the overlay, so the browser sees what the LCD sees
         frame_i += 1
