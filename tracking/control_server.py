@@ -286,6 +286,8 @@ button:disabled{color:#667;background:#181818;border-color:#282828}
   </button>
 </div>
 <div class="recline" id="rec_line"></div>
+<div class="recline" id="phone_line"></div>
+<div class="files" id="phone_save_row" hidden><a id="phone_save"></a></div>
 <div class="tel">
   <span><b id="t_state">-</b></span>
   <span><b id="t_fps">-</b> fps</span>
@@ -341,10 +343,67 @@ button:disabled{color:#667;background:#181818;border-color:#282828}
 </div>
 
 </div><script>
+// A phone has no console you can open in the field, so an uncaught error shows
+// up as nothing at all -- the page just stops answering taps. Put it on the
+// page instead. Deliberately the first thing in the script.
+function showFatal(what){
+  var el = document.getElementById('phone_line');
+  if (!el) return;
+  el.classList.add('err');
+  el.textContent = what;
+}
+window.onerror = function(msg, src, line){
+  showFatal('JS error: ' + msg + '  (line ' + line + ')');
+  return false;
+};
+window.addEventListener('unhandledrejection', function(e){
+  showFatal('unhandled: ' + ((e.reason && e.reason.message) || e.reason));
+});
+
 // Same-origin /stream, relayed from :8000 by this server. Pointing straight at
 // :8000 would be a different origin, which taints the canvas and makes
 // phone-side recording impossible -- the stream sends no CORS header.
 document.getElementById('cam').src = '/stream';
+
+// A multipart <img> whose connection dies keeps showing its last frame -- no
+// error, no event, just a still picture that looks exactly like live video.
+// Saving a file kills it on iOS; a Wi-Fi hiccup kills it in flight, and that
+// one matters, because the operator would be flying off a photograph.
+// So: sample a 16x16 thumbnail, and if it stops changing, reconnect.
+var STREAM_CHECK_MS = 2000;
+var STREAM_STALL_CHECKS = 3;   // ~6s of a truly identical picture
+var probeCanvas = null, lastSig = '', stillFor = 0, watchStream = true;
+
+function streamSignature(cam){
+  if (!probeCanvas) {
+    probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 16; probeCanvas.height = 16;
+  }
+  var c = probeCanvas.getContext('2d');
+  c.drawImage(cam, 0, 0, 16, 16);
+  var d = c.getImageData(0, 0, 16, 16).data, sig = '';
+  // Every 16th byte is plenty to tell a live scene from a frozen one, and
+  // keeps this cheap enough to run forever.
+  for (var i = 0; i < d.length; i += 16) sig += d[i].toString(16);
+  return sig;
+}
+function reloadStream(){
+  // A different URL is what forces a new connection; reusing the old one lets
+  // the browser hand back the same dead response.
+  document.getElementById('cam').src = '/stream?t=' + Date.now();
+  stillFor = 0; lastSig = '';
+}
+function checkStream(){
+  if (!watchStream) return;
+  var cam = document.getElementById('cam');
+  if (!cam.naturalWidth) return;
+  var sig;
+  try { sig = streamSignature(cam); }
+  catch (e) { watchStream = false; return; }   // tainted: nothing readable here
+  if (sig !== lastSig) { lastSig = sig; stillFor = 0; return; }
+  if (++stillFor >= STREAM_STALL_CHECKS) reloadStream();
+}
+setInterval(checkStream, STREAM_CHECK_MS);
 
 var st = {}, dragging = false, domainChosen = false, filesOpen = false;
 var h = document.getElementById('h');
@@ -468,9 +527,162 @@ function guardDownload(e){
     e.preventDefault();
   }
 }
+// The phone copy. Same frames, different machine: the drone can be lost, run
+// out of disk, or never come back, and the flight still exists on the handset.
+// mp4 first because iOS plays nothing else; webm because that is what Android
+// actually gives us. Empty string is a valid answer -- recorder present, none
+// of these names recognised -- and means "let the browser pick", so the
+// unsupported case has to be null, not falsy.
+var PHONE_MIMES = ['video/mp4;codecs=avc1', 'video/webm;codecs=vp9',
+                   'video/webm;codecs=vp8', 'video/webm'];
+var PHONE_FPS = 20;
+var PHONE_CHUNK_MS = 1000;
+var PHONE_MAX_S = 900;        // a tab left recording overnight must not eat the phone
+var PHONE_STALL_POLLS = 10;   // 500ms each: 5s of silence means the board is gone
+
+var phone = {rec: null, chunks: [], mime: null, startedAt: 0, bytes: 0,
+             timer: 0, note: '', noteErr: false, canvas: null, url: null};
+var pollFails = 0;
+
+function phoneMime(){
+  if (!window.MediaRecorder) return null;
+  if (!document.createElement('canvas').captureStream) return null;
+  for (var i = 0; i < PHONE_MIMES.length; i++)
+    if (MediaRecorder.isTypeSupported(PHONE_MIMES[i])) return PHONE_MIMES[i];
+  return '';
+}
+function phoneNote(text, isErr){
+  phone.note = text;
+  phone.noteErr = !!isErr;
+}
+function startPhoneRecording(){
+  if (phone.rec) return;
+  if (phone.mime === null) {
+    phoneNote('phone recording unavailable here -- drone copy only', true);
+    return;
+  }
+  // naturalWidth stays 0 until the first frame decodes. Sizing the canvas off
+  // it is the only way to match the stream, so no frame means no recording.
+  var cam = document.getElementById('cam');
+  if (!cam.naturalWidth) { phoneNote('phone: no video yet, try again', true); return; }
+
+  var c = phone.canvas || (phone.canvas = document.createElement('canvas'));
+  c.width = cam.naturalWidth;
+  c.height = cam.naturalHeight;
+  var ctx = c.getContext('2d');
+
+  var mr;
+  try {
+    var stream = c.captureStream(PHONE_FPS);
+    mr = phone.mime ? new MediaRecorder(stream, {mimeType: phone.mime})
+                    : new MediaRecorder(stream);
+  } catch (e) {
+    phoneNote('phone recording failed to start (' + e.name + ')', true);
+    return;
+  }
+
+  // The previous take's Save button goes away now: leaving it up next to a
+  // running recording invites saving the wrong flight.
+  document.getElementById('phone_save_row').hidden = true;
+
+  phone.chunks = [];
+  phone.bytes = 0;
+  phone.startedAt = Date.now();
+  mr.ondataavailable = function(e){
+    if (e.data && e.data.size) { phone.chunks.push(e.data); phone.bytes += e.data.size; }
+  };
+  mr.onstop = savePhoneRecording;
+  phone.timer = setInterval(function(){
+    // A tainted canvas throws here on every single frame, so one strike ends it
+    // rather than filling the console for the length of the flight.
+    try { ctx.drawImage(cam, 0, 0, c.width, c.height); }
+    catch (e) {
+      phoneNote('phone: cannot read the video (' + e.name + ')', true);
+      stopPhoneRecording();
+      return;
+    }
+    if ((Date.now() - phone.startedAt) / 1000 > PHONE_MAX_S) {
+      phoneNote('phone: hit the ' + Math.round(PHONE_MAX_S / 60) + ' min cap', false);
+      stopPhoneRecording();
+    }
+  }, Math.round(1000 / PHONE_FPS));
+
+  phone.rec = mr;
+  mr.start(PHONE_CHUNK_MS);   // timeslice: chunks land as we go, not all at the end
+  phoneNote('', false);
+}
+function stopPhoneRecording(){
+  if (phone.timer) { clearInterval(phone.timer); phone.timer = 0; }
+  var mr = phone.rec;
+  phone.rec = null;
+  if (!mr) return;
+  // If stop() throws, onstop never fires and the chunks would be dropped on
+  // the floor -- save them by hand instead.
+  try { mr.stop(); } catch (e) { savePhoneRecording(); }
+}
+// Offered as a button rather than downloaded automatically. The file is only
+// ready in MediaRecorder's onstop, which fires well after the tap that caused
+// it, and iOS Safari will not treat a download from there as user-initiated --
+// it refuses, or navigates away and takes the whole page with it. One extra tap
+// costs nothing and works on every browser.
+function savePhoneRecording(){
+  var chunks = phone.chunks;
+  phone.chunks = [];
+  if (!chunks.length) { phoneNote('phone: nothing was captured', true); return; }
+
+  var type = chunks[0].type || phone.mime || 'video/webm';
+  var blob = new Blob(chunks, {type: type});
+  var name = 'drone_' + phoneStamp() + (type.indexOf('mp4') >= 0 ? '.mp4' : '.webm');
+
+  var link = document.getElementById('phone_save');
+  if (phone.url) URL.revokeObjectURL(phone.url);
+  phone.url = URL.createObjectURL(blob);
+  link.href = phone.url;
+  link.setAttribute('download', name);
+  link.textContent = 'Save video  \\u00b7  ' + name + '  \\u00b7  ' + fmtBytes(blob.size);
+  // Saving is what drops the stream on iOS. Don't wait for the watchdog to
+  // notice six seconds later -- reconnect as soon as the download is away.
+  link.onclick = function(){ setTimeout(reloadStream, 1500); };
+  document.getElementById('phone_save_row').hidden = false;
+
+  // Append rather than replace. Every interesting save is one the operator did
+  // not ask for -- a tainted canvas, a lost link, the duration cap -- and the
+  // reason matters more than the filename. Overwriting it would leave a
+  // reassuring "ready" where the diagnosis should be.
+  var ready = 'ready to save  \\u00b7  ' + fmtBytes(blob.size);
+  phoneNote(phone.note ? phone.note + '  \\u00b7  ' + ready : 'phone: ' + ready,
+            phone.noteErr);
+}
+function phoneStamp(){
+  var d = new Date(), p = function(n){ return (n < 10 ? '0' : '') + n; };
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' +
+         p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+function paintPhone(){
+  var line = document.getElementById('phone_line');
+  if (phone.rec) {
+    line.classList.remove('err');
+    line.textContent = 'phone ' + fmtElapsed((Date.now() - phone.startedAt) / 1000) +
+                       '  \\u00b7  ' + fmtBytes(phone.bytes);
+  } else {
+    line.classList.toggle('err', phone.noteErr);
+    line.textContent = phone.note;
+  }
+}
+// The board stopped answering: Ctrl-C, a crash, or simply out of range. What
+// is buffered on the phone is now the only copy of the flight, so finalise it
+// rather than let it die with the tab.
+function onLinkFailure(){
+  pollFails++;
+  if (pollFails < PHONE_STALL_POLLS || !phone.rec) return;
+  phoneNote('drone stopped answering -- saving the phone recording', true);
+  stopPhoneRecording();
+}
 function send(cmd){
   fetch('/api/state', {method:'POST', body: JSON.stringify(cmd)})
-    .then(function(r){ return r.json(); }).then(paint).catch(function(){});
+    .then(function(r){ return r.json(); })
+    .then(function(s){ pollFails = 0; paint(s); })
+    .catch(onLinkFailure);
 }
 function chooseDomain(domain){
   domainChosen = true;
@@ -480,12 +692,22 @@ function setMode(mode){ send({mode: mode}); }
 function toggleFollow(){ send({follow_enabled: !st.follow_enabled}); }
 function toggleRecording(){
   if (!st.rec) return;
-  send({recording: !st.rec.is_recording});
+  var want = !st.rec.is_recording;
+  // Driven by the tap, not by the board's answer. If the drone refuses to
+  // record -- full disk, dead encoder -- its copy is the one we lose, and
+  // making the phone wait for its blessing would throw away the other one.
+  if (want) startPhoneRecording(); else stopPhoneRecording();
+  send({recording: want});
   if (filesOpen) loadFiles();   // a finished recording should appear in the list
 }
 // Poll by POST, not GET: the empty command doubles as the watchdog heartbeat,
 // and only POSTs refresh it.
-function poll(){ send({}); }
+function poll(){ send({}); paintPhone(); }
+
+phone.mime = phoneMime();
+if (phone.mime === null)
+  phoneNote('phone recording unavailable in this browser -- drone copy only', true);
+paintPhone();
 poll(); setInterval(poll, 500);
 </script></body></html>
 """
