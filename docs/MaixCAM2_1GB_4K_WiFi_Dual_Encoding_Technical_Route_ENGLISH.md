@@ -1,5 +1,56 @@
 # MaixCAM2 1GB 4K Vision and Wi‑Fi Video Transmission Technical Plan
 
+---
+
+## 0. Current Implementation Status
+
+**This document describes the target route. It is not what runs today.** Sections
+1–16 below are unchanged and remain the plan. This section records what is
+actually built, so the two are not confused.
+
+What runs today is in `tracking/`, written in MaixPy (Python), not MaixCDK/C++:
+
+| Area | Target route (sections 1–16) | Built today (`tracking/`) |
+|---|---|---|
+| Live video | 720p H.264 over RTSP | 640×480 MJPEG over HTTP |
+| Encoding | Dual hardware VENC (H.265 + H.264) | Single `to_jpeg()`, quality 85 |
+| Local recording | 4K H.265 to eMMC, 5-min segments | Concatenated JPEGs (`.mjpeg`) to `/root/recordings` |
+| Ground station | PC with VLC/ffplay/QGC | Phone browser, control page served by the board |
+| Language | MaixCDK / C++ | MaixPy / Python |
+
+Three deliberate departures, with reasons:
+
+**RTSP was dropped for MJPEG.** RTSP was tried and the latency was unfixable at
+our level of control over the stack. MJPEG via MaixPy's `http.JpegStreamer` is
+heavier on Wi‑Fi but the glass-to-glass delay is usable, and a person-following
+demo is judged on responsiveness. Dual VENC (sections 6–7) was never verified,
+so the H.264 path it depends on does not exist yet.
+
+**Recording is MJPEG, not H.265.** Every JPEG is self-delimiting: a file cut
+short by a dead battery or a Ctrl‑C loses only its final frame, where an
+unfinalised MP4/H.265 container is worth nothing at all. Measured on the board,
+a file truncated to 70% still decoded 71% of its frames. The cost is size —
+roughly 37KB/frame at quality 85, about 65MB/min at 30fps. Against 49GB free
+that is acceptable for hackathon-length flights.
+
+**The ground station is a phone, not a PC.** The board serves a control page on
+:8080 that works in a phone browser over plain HTTP. This drove one structural
+decision worth knowing: `JpegStreamer` on :8000 sends no
+`Access-Control-Allow-Origin` header and cannot be configured to, so a page on
+:8080 drawing that stream into a `<canvas>` would taint it and make phone-side
+recording impossible. The control server therefore relays :8000 through its own
+`/stream` route, putting page and video on one origin.
+
+Recording is dual: the same tap starts a file on the board **and** a
+`MediaRecorder` capture on the phone. Two copies, because a lost flight cannot
+be re-flown.
+
+Not yet built from the sections below: dual encoding, 4K capture, eMMC
+segmentation, RTSP, MAVLink (`send_to_fc()` in `tracking/main.py` is a stub),
+Wi‑Fi disconnection recovery, and the watchdog for memory and temperature.
+
+---
+
 ## 1. Project Goals
 
 Use the MaixCAM2 1GB 4K version to implement the following functions:
@@ -188,6 +239,25 @@ ffplay -fflags nobuffer \
 
 When the Wi‑Fi network is congested, video transmission frames may be actively dropped, but this must not block local recording, YOLO, or flight controller communication.
 
+> **As built:** RTSP is not in use. It was tried and the latency could not be
+> brought down, so the current program streams MJPEG from MaixPy's
+> `http.JpegStreamer` instead:
+>
+> ```text
+> http://<board-ip>:8000/stream
+> ```
+>
+> The control page relays the same stream on its own port so that page and
+> video share an origin (see section 0):
+>
+> ```text
+> http://<board-ip>:8080/stream
+> ```
+>
+> The frame-dropping rule above still holds and is implemented: `push_frame()`
+> in `tracking/main.py` swallows any streaming error and warns once, so a
+> failing live view never takes down tracking.
+
 ## 9. YOLO Processing Flow
 
 ```text
@@ -290,6 +360,49 @@ curl -X POST http://192.168.30.10:8000/api/record/stop
 
 Starting and stopping recording only controls whether VENC0's encoded data is written to the eMMC; it does not shut down the camera, YOLO, or the video transmission.
 
+> **As built:** the control service is on **:8080**, not :8000 — :8000 belongs
+> to `JpegStreamer`, which owns the port and has no route API. Recording is
+> started and stopped through the same state endpoint as every other control,
+> rather than through dedicated start/stop endpoints:
+>
+> ```text
+> GET  /                                    control page (phone browser)
+> GET  /api/state                           follow state + recording state
+> POST /api/state                           partial command, e.g. {"recording": true}
+> GET  /stream                              MJPEG relayed from :8000
+> GET  /api/record/files                    finished recordings
+> GET  /api/record/files/<name>/download    fetch one, supports HTTP Range
+> ```
+>
+> Start recording:
+>
+> ```bash
+> curl -X POST -d '{"recording": true}' http://<board-ip>:8080/api/state
+> ```
+>
+> Stop:
+>
+> ```bash
+> curl -X POST -d '{"recording": false}' http://<board-ip>:8080/api/state
+> ```
+>
+> The paragraph above still holds: starting and stopping recording only
+> controls whether encoded frames are written to disk. The camera, YOLO, the
+> stream, and the flight-controller link are untouched.
+>
+> Three properties worth knowing before changing this code:
+>
+> - **Only the tracking loop touches files.** The web thread sets intent on a
+>   `RecordState` and nothing more. If the web thread wrote frames too, a torn
+>   file would be one race away, mid-flight.
+> - **Files are `.part` until finalised**, then renamed. `list_recordings()`
+>   hides `.part` files deliberately — listing one would let the phone download
+>   half a flight and believe it had all of it. `Recorder.close()` runs from a
+>   `finally`, so Ctrl‑C still finalises.
+> - **Downloads are unauthenticated**, so a requested filename is matched
+>   against an anchored pattern *and* re-checked to still resolve inside the
+>   recordings directory. No arbitrary path ever reaches the filesystem.
+
 ## 12. Software Modules
 
 ```text
@@ -319,6 +432,22 @@ Module functions:
 - `storage_manager`: recording segmentation and capacity management;
 - `network_manager`: Wi‑Fi status and disconnection recovery;
 - `watchdog`: memory, temperature, and program fault monitoring.
+
+> **As built**, none of these C++ modules exist. The current program is Python:
+>
+> ```text
+> tracking/
+> ├── main.py             capture -> YOLO -> track -> overlay -> stream + record
+> ├── tracker_core.py     identity-aware tracking, no maix imports
+> ├── control_server.py   control page, JSON API, stream relay, downloads
+> ├── recorder.py         board-local .mjpeg recording
+> └── test_*.py           run on a laptop, no board or camera needed
+> ```
+>
+> `tracker_core.py` and `recorder.py` import nothing from `maix` on purpose, so
+> their tests run anywhere. `watchdog.cpp` above has one counterpart today: a
+> control-link watchdog in `control_server.py` that disables following if the
+> phone stops making contact. Memory and temperature monitoring do not exist.
 
 ## 13. Task Priorities
 

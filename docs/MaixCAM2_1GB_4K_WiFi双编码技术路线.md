@@ -1,5 +1,49 @@
 # MaixCAM2 1GB 4K 视觉与 Wi‑Fi 图传技术方案
 
+---
+
+## 0. 当前实现状态
+
+**本文描述的是目标路线，不是当前实际运行的程序。** 下面第 1–16 节保持原样，
+仍然是既定方案。本节记录当前真实实现，避免两者混淆。
+
+当前运行的代码在 `tracking/` 目录，使用 MaixPy（Python）编写，而非 MaixCDK/C++：
+
+| 方面 | 目标路线（第 1–16 节） | 当前实现（`tracking/`） |
+|---|---|---|
+| 实时图传 | 720p H.264 over RTSP | 640×480 MJPEG over HTTP |
+| 编码 | 双路硬件 VENC（H.265 + H.264） | 单路 `to_jpeg()`，质量 85 |
+| 本地录像 | 4K H.265 写入 eMMC，5 分钟分段 | JPEG 连续拼接（`.mjpeg`）写入 `/root/recordings` |
+| 地面站 | PC 上的 VLC/ffplay/QGC | 手机浏览器，控制页面由板端提供 |
+| 语言 | MaixCDK / C++ | MaixPy / Python |
+
+三处有意的偏离及其原因：
+
+**放弃 RTSP，改用 MJPEG。** RTSP 试过，延迟在我们能控制的范围内无法解决。
+MaixPy `http.JpegStreamer` 的 MJPEG 更占 Wi‑Fi 带宽，但端到端延迟可用，而人物
+跟随演示的评判标准就是响应速度。第 6–7 节的双 VENC 从未验证过，因此它所依赖的
+H.264 通路目前并不存在。
+
+**录像格式是 MJPEG，不是 H.265。** 每一帧 JPEG 都自带边界：电池耗尽或 Ctrl‑C
+导致文件被截断时，只会损失最后一帧；而未正常封装收尾的 MP4/H.265 文件则完全
+无法使用。板端实测：文件截断到 70% 仍能解出 71% 的帧。代价是体积——质量 85 下
+约 37KB/帧，30fps 约 65MB/分钟。相对 49GB 可用空间，对本次时长的飞行可以接受。
+
+**地面站是手机，不是 PC。** 板端在 :8080 提供控制页面，可在手机浏览器中通过
+普通 HTTP 访问。由此产生了一个值得注意的结构性决定：:8000 上的 `JpegStreamer`
+不发送 `Access-Control-Allow-Origin` 头，且无法配置，因此 :8080 上的页面若把该
+视频流画进 `<canvas>`，画布会被污染，手机端录像将无法实现。所以控制服务把
+:8000 的流经由自己的 `/stream` 路由转发，使页面与视频同源。
+
+录像是双份的：同一次点击会同时在板端写文件、在手机端用 `MediaRecorder` 录制。
+两份备份，因为丢失的飞行画面无法重飞。
+
+下列内容尚未实现：双编码、4K 采集、eMMC 分段、RTSP、MAVLink
+（`tracking/main.py` 中的 `send_to_fc()` 目前是空实现）、Wi‑Fi 断线恢复，
+以及内存和温度监控。
+
+---
+
 ## 1. 项目目标
 
 使用 MaixCAM2 1GB 4K 版本实现以下功能：
@@ -188,6 +232,22 @@ ffplay -fflags nobuffer \
 
 Wi‑Fi网络拥塞时允许主动丢弃图传帧，但不得阻塞本地录像、YOLO和飞控通信。
 
+> **实际实现：** 未使用 RTSP。试过，延迟压不下来，因此当前程序改用 MaixPy
+> `http.JpegStreamer` 输出 MJPEG：
+>
+> ```text
+> http://<板端IP>:8000/stream
+> ```
+>
+> 控制页面在自己的端口上转发同一路视频流，使页面与视频同源（见第 0 节）：
+>
+> ```text
+> http://<板端IP>:8080/stream
+> ```
+>
+> 上面的丢帧原则依然成立，并且已经实现：`tracking/main.py` 中的 `push_frame()`
+> 会吞掉所有图传异常并只告警一次，因此图传失败不会拖垮跟踪。
+
 ## 9. YOLO处理流程
 
 ```text
@@ -290,6 +350,44 @@ curl -X POST http://192.168.30.10:8000/api/record/stop
 
 录像启停只控制 VENC0 编码数据是否写入 eMMC，不关闭摄像头、YOLO和图传。
 
+> **实际实现：** 控制服务在 **:8080**，不是 :8000——:8000 被 `JpegStreamer`
+> 占用，它没有自定义路由接口。录像的启停与其他控制项共用同一个状态接口，
+> 而不是使用独立的 start/stop 端点：
+>
+> ```text
+> GET  /                                    控制页面（手机浏览器）
+> GET  /api/state                           跟随状态 + 录像状态
+> POST /api/state                           部分指令，例如 {"recording": true}
+> GET  /stream                              从 :8000 转发的 MJPEG
+> GET  /api/record/files                    已完成的录像列表
+> GET  /api/record/files/<name>/download    下载单个文件，支持 HTTP Range
+> ```
+>
+> 开始录像：
+>
+> ```bash
+> curl -X POST -d '{"recording": true}' http://<板端IP>:8080/api/state
+> ```
+>
+> 停止：
+>
+> ```bash
+> curl -X POST -d '{"recording": false}' http://<板端IP>:8080/api/state
+> ```
+>
+> 上面那句话依然成立：录像启停只控制编码后的帧是否写入磁盘，不影响摄像头、
+> YOLO、图传和飞控链路。
+>
+> 修改这部分代码前需要知道的三个性质：
+>
+> - **只有跟踪主循环碰文件。** Web 线程只在 `RecordState` 上设置意图，除此之外
+>   什么都不做。如果 Web 线程也写帧，飞行途中出现写坏的文件就只差一次竞态。
+> - **文件在完成前始终是 `.part`**，完成后才重命名。`list_recordings()` 有意
+>   隐藏 `.part` 文件——列出它会让手机下载到半段飞行却以为是完整的。
+>   `Recorder.close()` 由 `finally` 调用，因此 Ctrl‑C 也能正常收尾。
+> - **下载接口没有鉴权**，所以请求的文件名既要匹配严格锚定的模式，又要在解析
+>   后再次确认仍位于录像目录内。任意路径不会到达文件系统。
+
 ## 12. 软件模块
 
 ```text
@@ -319,6 +417,22 @@ src/
 - `storage_manager`：录像分段和容量管理；
 - `network_manager`：Wi‑Fi状态和断线恢复；
 - `watchdog`：内存、温度和程序异常监控。
+
+> **实际实现中**，上述 C++ 模块均不存在。当前程序是 Python：
+>
+> ```text
+> tracking/
+> ├── main.py             采集 -> YOLO -> 跟踪 -> 叠加 -> 图传 + 录像
+> ├── tracker_core.py     带身份保持的跟踪，不 import maix
+> ├── control_server.py   控制页面、JSON 接口、视频流转发、文件下载
+> ├── recorder.py         板端 .mjpeg 录像
+> └── test_*.py           可在笔记本上运行，不需要板子和摄像头
+> ```
+>
+> `tracker_core.py` 和 `recorder.py` 有意不 import 任何 `maix` 模块，因此它们的
+> 测试在任何机器上都能跑。上面的 `watchdog.cpp` 目前只有一个对应物：
+> `control_server.py` 中的控制链路看门狗，手机失联时会关闭跟随。内存和温度
+> 监控尚不存在。
 
 ## 13. 任务优先级
 
