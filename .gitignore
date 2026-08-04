@@ -25,3 +25,12 @@ Thumbs.db
 .claude/
 CLAUDE.local.md
 maixpy-skill/
+
+# Runtime measurements and board-generated media
+metrics/
+logs/
+recordings/
+*.csv
+*.mjpeg
+*.mp4
+*.h264
