@@ -77,7 +77,7 @@ input[type=range]{width:100%;accent-color:var(--blue)}
   <div id="target_mark" class="target-mark"></div>
   <div id="link_badge" class="badge bad">PX4 OFF</div>
   <button id="b_record" type="button" onclick="toggleRecording()" hidden
-          style="position:absolute;top:10px;left:10px;z-index:2;min-width:44px;
+          style="position:absolute;top:10px;right:10px;z-index:2;min-width:44px;
                  height:44px;border-radius:22px;background:#161616dd;color:#fff;
                  border:1px solid #444;font-weight:700">REC</button>
 </div>
