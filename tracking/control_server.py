@@ -8,8 +8,11 @@ Imports nothing from maix, so test_control_state.py runs it on a laptop.
 """
 
 import json
+import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONTROL_PORT = 8080
@@ -21,6 +24,65 @@ MAX_BODY_BYTES = 1024
 # Four missed 500ms polls. Long enough to ride out a hiccup, short enough that
 # a dropped phone stops the drone before it travels far.
 LINK_TIMEOUT_S = 2.0
+
+# Relay copy size. One JPEG at q85 is ~36KB, so this moves roughly a frame per
+# read without holding a large buffer per connected phone.
+RELAY_CHUNK_BYTES = 32 * 1024
+
+# Download copy size. Never read a whole recording -- a 5 minute flight is
+# ~400MB and the board has nothing like that much RAM.
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+# Long enough to survive the streamer being briefly busy; short enough that a
+# dead upstream fails the phone's <img> instead of hanging it forever.
+RELAY_CONNECT_TIMEOUT_S = 5.0
+
+DOWNLOAD_PREFIX = "/api/record/files/"
+DOWNLOAD_SUFFIX = "/download"
+
+
+def parse_range(header, size: int):
+    """Parse a single `bytes=` Range header. Returns (start, end) or None.
+
+    `end` is inclusive, HTTP-style. None means "serve the whole file with a
+    200" -- absent, malformed, or multi-range headers all take that path, which
+    is always a valid response. Only a genuinely unsatisfiable range gets to be
+    an error, and that is the caller's decision.
+
+    Android Chrome needs this to resume a download it dropped; without it a
+    flaky link restarts a 400MB pull from zero.
+    """
+    if not header or size <= 0:
+        return None
+
+    header = header.strip()
+    if not header.lower().startswith("bytes="):
+        return None
+
+    spec = header[6:].strip()
+    if "," in spec:            # multi-range: legal to ignore, so we do
+        return None
+    if "-" not in spec:
+        return None
+
+    first, _, last = spec.partition("-")
+    first, last = first.strip(), last.strip()
+
+    try:
+        if not first:
+            # "bytes=-500" -- the final 500 bytes.
+            if not last:
+                return None
+            start, end = max(0, size - int(last)), size - 1
+        else:
+            start = int(first)
+            end = int(last) if last else size - 1
+    except ValueError:
+        return None
+
+    if start < 0 or start >= size:
+        return None
+    return start, min(end, size - 1)
 
 
 class FollowState:
@@ -196,8 +258,15 @@ button:disabled{color:#667;background:#181818;border-color:#282828}
 .record-dot{width:13px;height:13px;border:2px solid #fff;border-radius:50%%}
 .record.on{border-color:#dc2626;background:#3b1414dd;color:#fff}
 .record.on .record-dot{border-color:#ef4444;background:#ef4444}
-.record-label{display:none;font-size:12px;font-weight:700}
+.record-label{display:none;font-size:12px;font-weight:700;
+              font-variant-numeric:tabular-nums}
 .record.on .record-label{display:inline}
+.recline{font-size:12px;color:#889;margin:6px 0 10px;min-height:16px}
+.recline.err{color:#f77}
+.files{margin-top:8px;display:flex;flex-direction:column;gap:6px}
+.files a{display:block;padding:12px;border:1px solid #333;border-radius:8px;
+         color:#9bf;text-decoration:none;font-size:14px}
+.files .empty{color:#889;font-size:13px}
 
 /* Rotation, not writing-mode: that needs a recent browser. -90deg puts min at
    the bottom; 90deg inverts it silently and drags backwards. */
@@ -212,10 +281,11 @@ button:disabled{color:#667;background:#181818;border-color:#282828}
 <div class="feed">
   <img id="cam" alt="stream">
   <button id="b_record" class="record" type="button" onclick="toggleRecording()"
-          aria-label="Start recording" title="Recording controls are not connected to video storage yet">
+          aria-label="Start recording" hidden>
     <span class="record-dot" aria-hidden="true"></span><span class="record-label">REC</span>
   </button>
 </div>
+<div class="recline" id="rec_line"></div>
 <div class="tel">
   <span><b id="t_state">-</b></span>
   <span><b id="t_fps">-</b> fps</span>
@@ -265,12 +335,18 @@ button:disabled{color:#667;background:#181818;border-color:#282828}
   </div>
 </div>
 
-</div><script>
-// Not from the Host header: that breaks on IPv6 and trusts a client header.
-document.getElementById('cam').src =
-  'http://' + location.hostname + ':%(stream_port)s/stream';
+<div class="row" id="files_row" hidden>
+  <button id="b_files" type="button" onclick="toggleFiles()">Recordings on drone</button>
+  <div id="files" class="files" hidden></div>
+</div>
 
-var st = {}, dragging = false, domainChosen = false, recording = false;
+</div><script>
+// Same-origin /stream, relayed from :8000 by this server. Pointing straight at
+// :8000 would be a different origin, which taints the canvas and makes
+// phone-side recording impossible -- the stream sends no CORS header.
+document.getElementById('cam').src = '/stream';
+
+var st = {}, dragging = false, domainChosen = false, filesOpen = false;
 var h = document.getElementById('h');
 var hval = document.getElementById('h_val');
 
@@ -309,6 +385,88 @@ function paint(s){
     h.value = s.height_m;
     hval.textContent = s.height_m.toFixed(1) + ' m';
   }
+
+  paintRecording(s.rec);
+}
+function fmtBytes(n){
+  if (n < 1048576) return (n / 1024).toFixed(0) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+function fmtElapsed(sec){
+  var m = Math.floor(sec / 60), r = Math.floor(sec %% 60);
+  return m + ':' + (r < 10 ? '0' : '') + r;
+}
+// The button follows the server, never the tap. A tap only sends intent; the
+// dot lights when the tracking loop reports a file is actually open. If the
+// board is wedged the button stays dark, which is the truth and is the point.
+function paintRecording(rec){
+  var b = document.getElementById('b_record');
+  var line = document.getElementById('rec_line');
+
+  // No rec block at all means recording was never wired up on this board --
+  // different from "not recording", and it gets no button rather than a dead one.
+  document.getElementById('files_row').hidden = !rec;
+  b.hidden = !rec;
+  if (!rec) { line.textContent = ''; return; }
+
+  b.classList.toggle('on', rec.is_recording);
+  b.setAttribute('aria-label', rec.is_recording ? 'Stop recording' : 'Start recording');
+  b.querySelector('.record-label').textContent = fmtElapsed(rec.elapsed_s);
+
+  document.getElementById('b_files').disabled = rec.is_recording;
+
+  line.classList.toggle('err', !!rec.last_error);
+  if (rec.last_error) {
+    line.textContent = rec.last_error;
+  } else if (rec.is_recording) {
+    line.textContent = rec.rec_id + '  ' + fmtBytes(rec.bytes_written) +
+                       '  \\u00b7  ' + fmtBytes(rec.free_bytes) + ' free';
+  } else {
+    line.textContent = fmtBytes(rec.free_bytes) + ' free on drone';
+  }
+}
+function toggleFiles(){
+  filesOpen = !filesOpen;
+  document.getElementById('files').hidden = !filesOpen;
+  if (filesOpen) loadFiles();
+}
+function loadFiles(){
+  var el = document.getElementById('files');
+  el.innerHTML = '<div class="empty">loading...</div>';
+  fetch('/api/record/files')
+    .then(function(r){ return r.json(); })
+    .then(function(d){ renderFiles(d.files || []); })
+    .catch(function(){
+      el.innerHTML = '<div class="empty">could not reach the drone</div>';
+    });
+}
+function renderFiles(files){
+  var el = document.getElementById('files');
+  el.innerHTML = '';
+  if (!files.length) {
+    el.innerHTML = '<div class="empty">no recordings yet</div>';
+    return;
+  }
+  files.forEach(function(f){
+    var a = document.createElement('a');
+    a.href = '/api/record/files/' + encodeURIComponent(f.name) + '/download';
+    a.setAttribute('download', f.name);
+    a.textContent = f.name + '   ' + fmtBytes(f.bytes);
+    a.onclick = guardDownload;
+    el.appendChild(a);
+  });
+}
+// A few hundred MB pulled off the board competes with the live view for the
+// same Wi-Fi. That is the operator's eyes, so it is worth an interruption.
+function guardDownload(e){
+  if (st.rec && st.rec.is_recording) {
+    e.preventDefault();
+    alert('Stop recording first. Downloading now would fight the recorder for the disk.');
+  } else if (st.follow_enabled &&
+             !confirm('The drone is following. A large download will stall the live view. Continue?')) {
+    e.preventDefault();
+  }
 }
 function send(cmd){
   fetch('/api/state', {method:'POST', body: JSON.stringify(cmd)})
@@ -321,11 +479,9 @@ function chooseDomain(domain){
 function setMode(mode){ send({mode: mode}); }
 function toggleFollow(){ send({follow_enabled: !st.follow_enabled}); }
 function toggleRecording(){
-  // This only communicates the UI state until server-side video capture exists.
-  recording = !recording;
-  var b = document.getElementById('b_record');
-  b.classList.toggle('on', recording);
-  b.setAttribute('aria-label', recording ? 'Stop recording' : 'Start recording');
+  if (!st.rec) return;
+  send({recording: !st.rec.is_recording});
+  if (filesOpen) loadFiles();   // a finished recording should appear in the list
 }
 // Poll by POST, not GET: the empty command doubles as the watchdog heartbeat,
 // and only POSTs refresh it.
@@ -338,6 +494,12 @@ poll(); setInterval(poll, 500);
 class _Handler(BaseHTTPRequestHandler):
     state = None
     stream_port = STREAM_PORT
+
+    # Both None when main.py runs without recording. Every recording route
+    # then 503s and the page hides its REC button, rather than crashing on the
+    # one flight where somebody commented the recorder out.
+    rec_state = None
+    recorder = None
 
     protocol_version = "HTTP/1.1"
 
@@ -359,18 +521,148 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_json(self, obj: dict) -> None:
         self._send(200, json.dumps(obj).encode(), "application/json")
 
+    def _full_state(self) -> dict:
+        """Follow state, plus recorder truth under "rec" when one is attached.
+
+        Nested rather than merged so the page can tell "not recording" apart
+        from "recording was never wired up" -- they want different buttons.
+        """
+        body = self.state.to_dict()
+        if self.rec_state is not None:
+            body["rec"] = self.rec_state.to_dict()
+        return body
+
     def do_GET(self) -> None:
-        if self.path == "/":
+        path = self.path.split("?", 1)[0]
+
+        if path == "/":
             page = PAGE % {
                 "hmin": FollowState.HEIGHT_MIN_M,
                 "hmax": FollowState.HEIGHT_MAX_M,
                 "stream_port": self.stream_port,
             }
             self._send(200, page.encode(), "text/html; charset=utf-8")
-        elif self.path == "/api/state":
-            self._send_json(self.state.to_dict())
+        elif path == "/api/state":
+            self._send_json(self._full_state())
+        elif path == "/stream":
+            self._relay_stream()
+        elif path == "/api/record/files":
+            self._list_recordings()
+        elif path.startswith(DOWNLOAD_PREFIX) and path.endswith(DOWNLOAD_SUFFIX):
+            name = path[len(DOWNLOAD_PREFIX):-len(DOWNLOAD_SUFFIX)]
+            self._download(urllib.parse.unquote(name))
         else:
             self._send(404, b"not found", "text/plain")
+
+    def _relay_stream(self) -> None:
+        """Pump :8000 through :8080 so the page and the video share an origin.
+
+        JpegStreamer sends no Access-Control-Allow-Origin and cannot be
+        configured to (measured), so a page on :8080 drawing an <img> from
+        :8000 taints the canvas and phone-side recording becomes impossible.
+        Relaying is the whole fix: same origin, no CORS involved.
+
+        The bytes are never parsed -- multipart framing is upstream's business.
+        """
+        url = "http://127.0.0.1:%d/stream" % self.stream_port
+        try:
+            upstream = urllib.request.urlopen(
+                url, timeout=RELAY_CONNECT_TIMEOUT_S)
+        except Exception as e:
+            self._send(502, ("stream unavailable (%s)" % type(e).__name__).encode(),
+                       "text/plain")
+            return
+
+        # No Content-Length is possible for a stream that never ends, so under
+        # HTTP/1.1 closing the connection is what delimits the body.
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", upstream.headers.get(
+            "Content-Type", "multipart/x-mixed-replace; boundary=frame"))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        try:
+            while True:
+                chunk = upstream.read(RELAY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except Exception:
+            # A phone closing its tab lands here every single time. It is the
+            # normal end of a stream, not an error worth printing.
+            pass
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    def _list_recordings(self) -> None:
+        if self.recorder is None:
+            self._send(503, b"recording not available", "text/plain")
+            return
+        self._send_json({"files": self.recorder.list_recordings()})
+
+    def _download(self, name: str) -> None:
+        """Serve one finalized recording, in chunks, with single-Range support.
+
+        `name` came from a URL on an unauthenticated network. resolve() is the
+        only thing standing between it and the filesystem: it rejects anything
+        outside ^rec_\\d{4,}\\.mjpeg$ and re-checks the resolved path is still
+        inside the recordings directory. An in-progress .part file cannot match
+        that pattern, so a half-written flight can never be downloaded as if it
+        were whole.
+        """
+        if self.recorder is None:
+            self._send(503, b"recording not available", "text/plain")
+            return
+
+        path = self.recorder.resolve(name)
+        if path is None:
+            self._send(404, b"no such recording", "text/plain")
+            return
+
+        try:
+            size = os.path.getsize(path)
+            f = open(path, "rb")
+        except OSError:
+            self._send(404, b"no such recording", "text/plain")
+            return
+
+        with f:
+            span = parse_range(self.headers.get("Range"), size)
+            if span is None:
+                start, end = 0, size - 1
+                code = 200
+            else:
+                start, end = span
+                code = 206
+
+            self.send_response(code)
+            self.send_header("Content-Type", "video/x-motion-jpeg")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % name)
+            if code == 206:
+                self.send_header("Content-Range",
+                                 "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+
+            try:
+                f.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = f.read(min(DOWNLOAD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except Exception:
+                # Phone walked out of Wi-Fi range mid-download. It will send a
+                # Range request when it comes back; nothing to report here.
+                self.close_connection = True
 
     def do_POST(self) -> None:
         if self.path != "/api/state":
@@ -397,23 +689,32 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         rejected = self.state.apply(cmd)
+        if self.rec_state is not None:
+            rejected += self.rec_state.apply(cmd)
+        elif "recording" in cmd:
+            rejected.append("recording")
         self.state.mark_contact()
 
-        body = self.state.to_dict()
+        body = self._full_state()
         if rejected:
             body["rejected"] = rejected
         self._send_json(body)
 
 
 def start_control_server(state: FollowState, port: int = CONTROL_PORT,
-                         stream_port: int = STREAM_PORT):
+                         stream_port: int = STREAM_PORT,
+                         rec_state=None, recorder=None):
     """Serve the control page in a daemon thread. Returns the server or None.
 
     Returns rather than raises: losing the control page must not take down
     tracking.
+
+    `rec_state` and `recorder` are optional; without them the recording routes
+    report 503 and everything else works exactly as before.
     """
     handler = type("Handler", (_Handler,),
-                   {"state": state, "stream_port": stream_port})
+                   {"state": state, "stream_port": stream_port,
+                    "rec_state": rec_state, "recorder": recorder})
     try:
         server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     except Exception as e:

@@ -2,7 +2,7 @@
 
 from typing import List, Tuple
 
-from control_server import LINK_TIMEOUT_S, FollowState
+from control_server import LINK_TIMEOUT_S, FollowState, parse_range
 
 
 def new_state() -> FollowState:
@@ -173,6 +173,50 @@ def test_hud_line_reports_the_current_command() -> None:
     line = s.hud_line()
     for token in ("pitch", "air", "2.0", "FOLLOW"):
         assert token in line, "%r missing from HUD line %r" % (token, line)
+
+
+def test_range_absent_or_malformed_means_whole_file() -> None:
+    # None is the "serve a plain 200" signal. Every one of these is a header we
+    # are entitled to ignore, and ignoring is always a valid HTTP response.
+    for header in (None, "", "items=0-1", "bytes=", "bytes=abc-def",
+                   "bytes=0-1,5-6", "bytes=-", "bytes=100"):
+        assert parse_range(header, 1000) is None, \
+            "%r was parsed as a range" % (header,)
+
+
+def test_range_parses_an_explicit_span() -> None:
+    assert parse_range("bytes=100-199", 1000) == (100, 199), \
+        "explicit span parsed as %r" % (parse_range("bytes=100-199", 1000),)
+
+
+def test_open_ended_range_runs_to_the_last_byte() -> None:
+    # This is the resume case: Android Chrome asks for bytes=N- after a drop.
+    assert parse_range("bytes=900-", 1000) == (900, 999), \
+        "open-ended range parsed as %r" % (parse_range("bytes=900-", 1000),)
+
+
+def test_suffix_range_counts_back_from_the_end() -> None:
+    assert parse_range("bytes=-500", 1000) == (500, 999), \
+        "suffix range parsed as %r" % (parse_range("bytes=-500", 1000),)
+    assert parse_range("bytes=-5000", 1000) == (0, 999), \
+        "an oversized suffix range did not clamp to the file"
+
+
+def test_range_end_is_clamped_to_the_file() -> None:
+    # A phone asking past the end must get the file, not a seek past EOF.
+    assert parse_range("bytes=0-99999", 1000) == (0, 999), \
+        "end was not clamped: %r" % (parse_range("bytes=0-99999", 1000),)
+
+
+def test_range_starting_past_the_end_is_refused() -> None:
+    assert parse_range("bytes=1000-", 1000) is None, \
+        "a start at EOF was accepted"
+    assert parse_range("bytes=5000-6000", 1000) is None, \
+        "a start past EOF was accepted"
+
+
+def test_range_on_an_empty_file_is_refused() -> None:
+    assert parse_range("bytes=0-", 0) is None, "ranged into an empty file"
 
 
 def main() -> None:
