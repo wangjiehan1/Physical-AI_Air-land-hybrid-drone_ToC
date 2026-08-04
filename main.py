@@ -15,6 +15,7 @@ from control_state import SharedControlState  # noqa: E402
 from follow_manager import FollowManager  # noqa: E402
 from gimbal_controller import GimbalController  # noqa: E402
 from px4_link import Px4Link  # noqa: E402
+from recorder import RecordState, Recorder  # noqa: E402
 from tracker_core import Detection, PersonTracker, TrackerConfig  # noqa: E402
 from visual_velocity_controller import VisualVelocityController  # noqa: E402
 
@@ -57,11 +58,65 @@ def to_cv(img):
         return None
 
 
-def push_frame(stream, img):
-    if stream is None:
+# to_jpeg() returns an Image, not bytes, and the method that unwraps it is
+# named differently across MaixPy builds. Resolved once at startup.
+JPEG_BYTE_ACCESSORS = ("to_bytes", "tobytes", "get_bytes", "to_str")
+
+
+def find_jpeg_accessor(jpg):
+    """Which method gets raw bytes out of a to_jpeg() result, if any.
+
+    Checks the bytes rather than trusting the name: a to_str() returning a str
+    would be written happily and produce a file that decodes to nothing.
+    """
+    for name in JPEG_BYTE_ACCESSORS:
+        method = getattr(jpg, name, None)
+        if method is None:
+            continue
+        try:
+            data = method()
+        except Exception:
+            continue
+        if isinstance(data, (bytes, bytearray)) and data[:2] == b"\xff\xd8":
+            return name
+    return None
+
+
+def encode_jpeg(img, accessor):
+    """Encode one frame once. Returns (jpeg Image, raw bytes); either may be None.
+
+    Shared between the stream and the recorder deliberately -- the encode costs
+    more than either consumer, and doing it twice comes out of tracking fps.
+    """
+    try:
+        jpg = img.to_jpeg()
+    except Exception as exc:
+        warn_once(
+            "encode",
+            "to_jpeg failed ({}: {}) -- live view and recording off, "
+            "vision and PX4 continue.".format(type(exc).__name__, exc),
+        )
+        return None, None
+
+    if accessor is None:
+        return jpg, None
+    try:
+        return jpg, getattr(jpg, accessor)()
+    except Exception as exc:
+        warn_once(
+            "jpegbytes",
+            "{}() failed ({}: {}) -- recording off, stream continues.".format(
+                accessor, type(exc).__name__, exc
+            ),
+        )
+        return jpg, None
+
+
+def push_frame(stream, jpg):
+    if stream is None or jpg is None:
         return
     try:
-        stream.write(img.to_jpeg())
+        stream.write(jpg)
     except Exception as exc:
         warn_once(
             "mjpeg",
@@ -259,6 +314,16 @@ def main():
 
     tracker = PersonTracker(TrackerConfig(), width, height)
 
+    # One throwaway frame, purely to learn how this build hands back JPEG bytes.
+    # No accessor means no recording, and the REC button never appears.
+    accessor = find_jpeg_accessor(cam.read().to_jpeg())
+    rec_state, recorder = RecordState(), None
+    if accessor is None:
+        print("[REC] WARNING: no byte accessor on to_jpeg() -- recording off")
+    else:
+        recorder = Recorder()
+        print("[REC] {} (via {}())".format(recorder.directory, accessor))
+
     shared_state = SharedControlState()
     px4 = Px4Link()
     controller = VisualVelocityController(px4, shared_state)
@@ -277,7 +342,9 @@ def main():
         controller.start()
         gimbal.start()
         manager.start()
-        control_server = start_control_server(manager, shared_state)
+        control_server = start_control_server(manager, shared_state,
+                                              rec_state=rec_state,
+                                              recorder=recorder)
 
         print("[APP] V3.2 web control started")
 
@@ -327,11 +394,11 @@ def main():
             )
 
             frame_index += 1
-            if (
-                stream is not None
-                and frame_index % max(1, config.MJPEG_STREAM_EVERY_N) == 0
-            ):
-                push_frame(stream, img)
+            if frame_index % max(1, config.MJPEG_STREAM_EVERY_N) == 0:
+                jpg, jpeg = encode_jpeg(img, accessor)
+                push_frame(stream, jpg)
+                if recorder is not None:
+                    recorder.sync(rec_state, jpeg)
 
             if disp is not None:
                 disp.show(img)
@@ -371,6 +438,9 @@ def main():
                 last_report = now
 
     finally:
+        if recorder is not None:
+            recorder.close()
+
         if control_server is not None:
             try:
                 control_server.shutdown()
