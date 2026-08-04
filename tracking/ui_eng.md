@@ -109,7 +109,8 @@ The two modes are available only in Air mode. Ground mode uses ground-follow beh
 - In Gimbal-fixed horizontal following mode, the altitude slider is greyed out and cannot be changed because the mode does not require a target flight altitude.
 - In Set-altitude + gimbal-pitch following mode, the altitude slider sets the target flight altitude. The drone holds that altitude while the gimbal adjusts pitch to keep the target in frame.
 - Ground mode has no selectable aerial follow mode. When switched to Air mode, the user can choose Gimbal-fixed horizontal following mode or Set-altitude + gimbal-pitch following mode.
-- Put a recording control in the live-camera area. It is independent of Ground/Air and follow state; recording commands and video storage still need to be implemented.
+- Put a recording control in the live-camera area, independent of Ground/Air and follow state. The user starts and stops recording from the phone.
+- While recording, the drone saves the video to its local eMMC. After recording stops and the file is finalized, the phone downloads a copy to Files/Downloads. The original remains on the drone so a failed download can be retried.
 
 ---
 
@@ -125,7 +126,7 @@ Currently need to implement:
    - Height slider control.
    - Ground/air status switching; Ground mode supports ground following but does not use altitude control.
    - Aerial follow mode switch.
-   - Live-camera recording control (recording behavior to be implemented later).
+   - Live-camera recording control, with the file retained locally on the drone and a copy downloaded to the phone.
 
 The current stage focuses on function definition and does not involve specific UI design and interaction solutions.
 

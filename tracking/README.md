@@ -55,6 +55,68 @@ grows; after 20 lost frames it searches the whole frame but only re-locks on
 someone matching the original (anchor) appearance — the same person keeps the
 same target ID, per §9.
 
+## Live view, phone control, and recording
+
+`main.py` is the full app: tracker + live video + phone control + recording.
+`person_tracker.py` is the tracker on its own, for bench work.
+
+```bash
+scp tracking/{main,tracker_core,recorder,control_server}.py root@<cam-ip>:/root/tracking/
+ssh root@<cam-ip> "cd /root/tracking && python main.py"
+```
+
+Two pages, both over plain HTTP on the drone's Wi-Fi:
+
+| URL | What it is |
+|---|---|
+| `http://<cam-ip>:8000` | Raw MJPEG stream, nothing else |
+| `http://<cam-ip>:8080` | Control page — follow mode, altitude, REC, recordings |
+
+Use **:8080** on a phone. It relays the stream through itself so the page and
+the video share an origin; pointed straight at :8000 the browser treats the
+video as foreign and phone-side recording stops working.
+
+### Recording
+
+One tap on REC starts **two** recordings — one on the drone, one on the phone —
+because a lost drone and a closed browser tab are different accidents.
+
+- **Drone**: `/root/recordings/rec_NNNN.mjpeg`. Written by the tracking loop,
+  finalised on stop or exit. Survives a crash; a power cut costs the last frame
+  and nothing else.
+- **Phone**: a *Save video* button appears when recording stops. It is a button
+  rather than an automatic download because iOS refuses downloads that don't
+  come from a tap.
+
+`Recordings on drone` lists and downloads the drone's copies. It's disabled
+while recording — a large download would fight the live view for the same Wi-Fi.
+
+### The .mjpeg files need converting
+
+They are JPEGs concatenated with no container, so most players show one frame
+and stop. **The file is not broken.** Check and convert:
+
+```bash
+python tools/board-probes/verify_recording.py rec_0001.mjpeg
+ffmpeg -f mjpeg -framerate 20 -i rec_0001.mjpeg -c:v copy rec_0001.mp4
+```
+
+The format is deliberate: every frame carries its own start/end marker, so a
+file cut off mid-write still plays up to the cut. An mp4 truncated the same way
+opens in nothing.
+
+### Testing without the board
+
+```bash
+python tracking/try_ui.py
+```
+
+Fake camera, real recorder, whole control page. Open the address it prints on a
+phone on the same Wi-Fi. Everything except the tracker works.
+
+Measured on the board: ~30 fps tracking alone, ~20 fps with streaming and
+recording. Real frames are ~49 KB, so recording costs ~60 MB/minute.
+
 ## Output → PX4
 
 Every frame produces a `TargetReport` with the §9 error formula already
