@@ -1,0 +1,15 @@
+[Unit]
+Description=MaixCAM2 PX4 Person Follow Web V3.2
+After=multi-user.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/maixcam2_px4_person_follow_frontend_v32
+ExecStart=/usr/bin/python3 -u /root/maixcam2_px4_person_follow_frontend_v32/main.py
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

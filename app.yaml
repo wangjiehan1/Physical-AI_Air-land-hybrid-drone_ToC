@@ -1,0 +1,17 @@
+id: maixcam2_px4_person_follow_frontend_v32
+name: PX4 Person Follow Web V3.2
+name[zh]: PX4人员跟随前端V3.2
+version: 3.2.0
+author: MaixCAM2 User
+desc: Ground/Air follow web UI, MJPEG, fixed altitude, takeoff/land, UDP and gimbal
+desc[zh]: 陆空跟随网页、MJPEG、定高、起降、UDP地面站与云台
+files:
+  - main.py
+  - config.py
+  - control_state.py
+  - control_api.py
+  - follow_manager.py
+  - tracker_core.py
+  - visual_velocity_controller.py
+  - gimbal_controller.py
+  - px4_link.py
