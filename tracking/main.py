@@ -34,6 +34,12 @@ FPS_WINDOW_S = 2.0
 # expendable half.
 STREAM_EVERY_N = 1
 
+# Board measurement: the to_jpeg() default of 95 costs 74KB/frame, i.e. ~18Mbps
+# of Wi-Fi and 267MB/min once recording writes the same bytes to disk. 85 halves
+# both and the difference is not visible at 640x480. Below ~75 it starts to show
+# on the overlay text.
+JPEG_QUALITY = 85
+
 COLOR_TARGET = image.Color.from_rgb(0, 255, 0)
 COLOR_OTHER = image.Color.from_rgb(160, 160, 160)
 COLOR_SEARCH = image.Color.from_rgb(255, 255, 0)
@@ -87,7 +93,7 @@ def push_frame(stream, img) -> None:
     must not take down the tracking that actually flies the drone.
     """
     try:
-        stream.write(img.to_jpeg())
+        stream.write(img.to_jpeg(quality=JPEG_QUALITY))
     except Exception as e:
         warn_once("stream", "stream write failed (%s: %s) -- live view is off, "
                             "tracking continues." % (type(e).__name__, e))
