@@ -119,6 +119,49 @@ def test_close_finalizes_an_open_recording() -> None:
         f.cleanup()
 
 
+def test_a_frame_that_failed_to_encode_is_skipped_not_written() -> None:
+    f = Fixture()
+    try:
+        f.state.apply({"recording": True})
+        f.rec.sync(f.state, FRAME)
+        f.rec.sync(f.state, None)
+        f.rec.sync(f.state, FRAME)
+        f.state.apply({"recording": False})
+        f.rec.sync(f.state, None)
+        path = os.path.join(f.dir, "rec_0001.mjpeg")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        assert data == FRAME * 2, "None frame reached the file: %r" % data
+    finally:
+        f.cleanup()
+
+
+def test_a_stop_lands_even_when_no_frame_can_be_encoded() -> None:
+    # If encoding breaks mid-recording, sync() still gets called every frame
+    # with None. The .part must not outlive the recording because of it.
+    f = Fixture()
+    try:
+        f.state.apply({"recording": True})
+        f.run(3)
+        f.state.apply({"recording": False})
+        f.rec.sync(f.state, None)
+        assert f.names() == ["rec_0001.mjpeg"], \
+            "stop with no frame left %r" % f.names()
+    finally:
+        f.cleanup()
+
+
+def test_no_frames_at_all_creates_no_file() -> None:
+    f = Fixture()
+    try:
+        f.state.apply({"recording": True})
+        f.rec.sync(f.state, None)
+        assert f.names() == [], "an unencodable start made %r" % f.names()
+        assert os.listdir(f.dir) == [], "left %r" % os.listdir(f.dir)
+    finally:
+        f.cleanup()
+
+
 def test_second_recording_gets_a_new_index() -> None:
     f = Fixture()
     try:

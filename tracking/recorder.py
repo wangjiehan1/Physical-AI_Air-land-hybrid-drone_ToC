@@ -134,8 +134,14 @@ class Recorder:
         except OSError:
             pass
 
-    def sync(self, state: RecordState, jpeg) -> None:
-        """One frame. The only entry point that touches a recording file."""
+    def sync(self, state: RecordState, jpeg=None) -> None:
+        """One frame. The only entry point that touches a recording file.
+
+        `jpeg` may be None for a frame that could not be encoded. Intent is
+        still processed, so a stop still lands and the file is still finalised
+        even if encoding has broken -- an open .part outliving the recording
+        is the one outcome worth ruling out.
+        """
         self._refresh_space(state)
 
         if not state.wants_recording():
@@ -145,6 +151,9 @@ class Recorder:
             return
 
         if self._failed:
+            return
+
+        if jpeg is None:
             return
 
         if self._f is None and not self._start(state):
