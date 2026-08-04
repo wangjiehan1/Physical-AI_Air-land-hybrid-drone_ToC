@@ -168,9 +168,11 @@ PAGE = """<!doctype html>
 <title>Drone follow</title>
 <style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:#111;color:#eee;
      font:15px system-ui,-apple-system,sans-serif}
 .wrap{max-width:560px;margin:0 auto;padding:12px}
+.feed{position:relative}
 img{width:100%%;border-radius:8px;background:#000;display:block}
 .tel{display:flex;gap:14px;font-size:13px;color:#889;margin:8px 0 14px}
 .tel b{color:#eee;font-weight:600;font-variant-numeric:tabular-nums}
@@ -182,8 +184,20 @@ img{width:100%%;border-radius:8px;background:#000;display:block}
 .seg{display:flex;gap:8px}
 button{flex:1;padding:14px 8px;font-size:15px;border:1px solid #333;
        background:#1c1c1c;color:#eee;border-radius:8px}
-button.on{background:#2563eb;border-color:#2563eb}
+button.on{background:#2563eb;border-color:#2563eb;color:#fff}
 button.stop.on{background:#dc2626;border-color:#dc2626}
+button:disabled{color:#667;background:#181818;border-color:#282828}
+.state-select{margin-bottom:16px}
+.selected-mode{pointer-events:none}
+.single-mode button{flex:0 0 calc((100%% - 8px) / 2)}
+.record{position:absolute;top:10px;right:10px;z-index:1;display:flex;
+        align-items:center;justify-content:center;gap:6px;min-width:42px;
+        height:42px;padding:0 11px;border-radius:21px;background:#161616dd}
+.record-dot{width:13px;height:13px;border:2px solid #fff;border-radius:50%%}
+.record.on{border-color:#dc2626;background:#3b1414dd;color:#fff}
+.record.on .record-dot{border-color:#ef4444;background:#ef4444}
+.record-label{display:none;font-size:12px;font-weight:700}
+.record.on .record-label{display:inline}
 
 /* Rotation, not writing-mode: that needs a recent browser. -90deg puts min at
    the bottom; 90deg inverts it silently and drags backwards. */
@@ -195,42 +209,58 @@ button.stop.on{background:#dc2626;border-color:#dc2626}
              transform:translate(-50%%,-50%%) rotate(-90deg)}
 </style></head><body><div class="wrap">
 
-<img id="cam" alt="stream">
+<div class="feed">
+  <img id="cam" alt="stream">
+  <button id="b_record" class="record" type="button" onclick="toggleRecording()"
+          aria-label="Start recording" title="Recording controls are not connected to video storage yet">
+    <span class="record-dot" aria-hidden="true"></span><span class="record-label">REC</span>
+  </button>
+</div>
 <div class="tel">
   <span><b id="t_state">-</b></span>
   <span><b id="t_fps">-</b> fps</span>
   <span>err <b id="t_err">-</b></span>
 </div>
 
-<div class="pad">
-  <div class="hcol" id="height_control" hidden>
+<div class="seg state-select">
+  <button id="d_ground" type="button" onclick="chooseDomain('ground')">Ground</button>
+  <button id="d_air" type="button" onclick="chooseDomain('air')">Air</button>
+</div>
+
+<div class="pad" id="ground_panel" hidden>
+  <div class="hcol" aria-hidden="true"></div>
+  <div class="ctrl">
+    <div class="row">
+      <div class="lab">Ground follow mode</div>
+      <div class="seg single-mode">
+        <button class="selected-mode on" type="button" aria-pressed="true">Ground<br>follow</button>
+      </div>
+    </div>
+    <div class="row">
+      <button id="b_follow_ground" class="stop" type="button" onclick="toggleFollow()">Start following</button>
+    </div>
+  </div>
+</div>
+
+<div class="pad" id="air_panel" hidden>
+  <div class="hcol">
     <div class="hval" id="h_val">-</div>
     <div class="hwrap">
       <input type="range" id="h" min="%(hmin)s" max="%(hmax)s" step="0.1">
     </div>
-    <div class="lab" style="margin-top:6px">Height</div>
+    <div class="lab" style="margin-top:6px">Altitude</div>
   </div>
 
   <div class="ctrl">
     <div class="row">
-      <div class="lab">Follow</div>
+      <div class="lab">Air follow mode</div>
       <div class="seg">
-        <button id="b_follow" class="stop" onclick="toggleFollow()">HOLD</button>
+        <button id="m_level" type="button" onclick="setMode('level')">Gimbal<br>level</button>
+        <button id="m_pitch" type="button" onclick="setMode('pitch')">Fixed<br>altitude</button>
       </div>
     </div>
     <div class="row">
-      <div class="lab">Mode</div>
-      <div class="seg">
-        <button id="m_level" onclick="send({mode:'level'})">Level<br>behind</button>
-        <button id="m_pitch" onclick="send({mode:'pitch'})">Fixed<br>height</button>
-      </div>
-    </div>
-    <div class="row">
-      <div class="lab">Domain</div>
-      <div class="seg">
-        <button id="d_ground" onclick="send({domain:'ground'})">Ground</button>
-        <button id="d_air" onclick="send({domain:'air'})">Air</button>
-      </div>
+      <button id="b_follow_air" class="stop" type="button" onclick="toggleFollow()">Start following</button>
     </div>
   </div>
 </div>
@@ -240,7 +270,7 @@ button.stop.on{background:#dc2626;border-color:#dc2626}
 document.getElementById('cam').src =
   'http://' + location.hostname + ':%(stream_port)s/stream';
 
-var st = {}, dragging = false;
+var st = {}, dragging = false, domainChosen = false, recording = false;
 var h = document.getElementById('h');
 var hval = document.getElementById('h_val');
 
@@ -258,15 +288,22 @@ function paint(s){
   document.getElementById('t_err').textContent =
     s.error_x.toFixed(2) + ',' + s.error_y.toFixed(2);
 
-  var b = document.getElementById('b_follow');
-  b.textContent = s.follow_enabled ? 'FOLLOWING' : 'HOLD';
-  b.classList.toggle('on', s.follow_enabled);
+  var following = s.follow_enabled;
+  ['b_follow_ground', 'b_follow_air'].forEach(function(id){
+    var b = document.getElementById(id);
+    b.textContent = following ? 'Stop following' : 'Start following';
+    b.classList.toggle('on', following);
+  });
 
   document.getElementById('m_level').classList.toggle('on', s.mode == 'level');
   document.getElementById('m_pitch').classList.toggle('on', s.mode == 'pitch');
-  document.getElementById('d_ground').classList.toggle('on', s.domain == 'ground');
-  document.getElementById('d_air').classList.toggle('on', s.domain == 'air');
-  document.getElementById('height_control').hidden = s.domain != 'air';
+  document.getElementById('d_ground').classList.toggle('on',
+      domainChosen && s.domain == 'ground');
+  document.getElementById('d_air').classList.toggle('on',
+      domainChosen && s.domain == 'air');
+  document.getElementById('ground_panel').hidden = !domainChosen || s.domain != 'ground';
+  document.getElementById('air_panel').hidden = !domainChosen || s.domain != 'air';
+  h.disabled = s.mode != 'pitch';
 
   if (!dragging) {
     h.value = s.height_m;
@@ -277,7 +314,19 @@ function send(cmd){
   fetch('/api/state', {method:'POST', body: JSON.stringify(cmd)})
     .then(function(r){ return r.json(); }).then(paint).catch(function(){});
 }
+function chooseDomain(domain){
+  domainChosen = true;
+  send({domain: domain, follow_enabled: false});
+}
+function setMode(mode){ send({mode: mode}); }
 function toggleFollow(){ send({follow_enabled: !st.follow_enabled}); }
+function toggleRecording(){
+  // This only communicates the UI state until server-side video capture exists.
+  recording = !recording;
+  var b = document.getElementById('b_record');
+  b.classList.toggle('on', recording);
+  b.setAttribute('aria-label', recording ? 'Stop recording' : 'Start recording');
+}
 // Poll by POST, not GET: the empty command doubles as the watchdog heartbeat,
 // and only POSTs refresh it.
 function poll(){ send({}); }
